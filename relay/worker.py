@@ -45,9 +45,25 @@ def publish_batch(producer: Producer) -> int:
     return count
 
 
-def ingest_message(raw: bytes) -> None:
-    message = json.loads(raw)
-    event_id, tenant_id = uuid.UUID(message["id"]), message["tenant_id"]
+def parse_record(raw: bytes | None) -> tuple[uuid.UUID, str]:
+    """Classify permanent envelope errors before opening a database connection."""
+    if raw is None:
+        raise ValueError("missing event envelope")
+    try:
+        message = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid event JSON") from exc
+    if not isinstance(message, dict) or not isinstance(message.get("id"), str):
+        raise ValueError("invalid event ID")
+    tenant_id = message.get("tenant_id")
+    if not isinstance(tenant_id, str) or not tenant_id or "\x00" in tenant_id:
+        raise ValueError("invalid tenant ID")
+    tenant_id.encode("utf-8")
+    return uuid.UUID(message["id"]), tenant_id
+
+
+def ingest_message(raw: bytes | None) -> None:
+    event_id, tenant_id = parse_record(raw)
     with connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             # Never trust a tenant ID from Kafka without checking the stored event.
@@ -149,7 +165,7 @@ def consumer_loop() -> None:
             try:
                 ingest_message(msg.value())
                 consumer.commit(message=msg, asynchronous=False)
-            except (ValueError, json.JSONDecodeError) as exc:
+            except ValueError as exc:
                 # Permanently malformed records must not block the partition forever.
                 result = []
                 dead_letter.produce("relay.invalid.v1", key=msg.key(), value=msg.value(),
@@ -158,9 +174,11 @@ def consumer_loop() -> None:
                 dead_letter.flush(10)
                 if result == [None]:
                     consumer.commit(message=msg, asynchronous=False)
+                    log.warning("quarantined invalid Kafka message: %s", exc)
                 else:
                     consumer.seek(TopicPartition(msg.topic(), msg.partition(), msg.offset()))
-                log.warning("quarantined invalid Kafka message: %s", exc)
+                    log.error("quarantine unconfirmed; retrying record")
+                    time.sleep(2)
             except Exception:
                 log.exception("ingest failed; partition will be retried after restart")
                 # Never commit past a failed record in this partition.
