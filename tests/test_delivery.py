@@ -133,3 +133,26 @@ def test_real_tls_verifies_original_hostname(certificate_host, succeeds):
     assert bool(received) is succeeds
     if succeeds:
         assert f'Host: hooks.example.com:{port}'.encode() in received[0]
+
+
+@pytest.mark.parametrize("raw", [
+    None, b"{", b"null", b"[]", b"{}", b'{"id":1}',
+    b'{"id":"invalid","tenant_id":"acme"}',
+    b'{"id":"00000000-0000-0000-0000-000000000001"}',
+    b'{"id":"00000000-0000-0000-0000-000000000001","tenant_id":[]}',
+])
+def test_malformed_record_never_opens_database(raw):
+    from relay.worker import ingest_message
+
+    with patch("relay.worker.connection") as connect:
+        with pytest.raises(ValueError):
+            ingest_message(raw)
+        connect.assert_not_called()
+
+
+def test_valid_record_preserves_event_and_tenant():
+    from uuid import UUID
+    from relay.worker import parse_record
+
+    raw = b'{"id":"00000000-0000-0000-0000-000000000001","tenant_id":"acme"}'
+    assert parse_record(raw) == (UUID(int=1), "acme")
